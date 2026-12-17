@@ -2583,6 +2583,8 @@ def _row_to_language(r: dict) -> dict:
         "code": r["code"],
         "name": r["name"],
         "is_default": bool(r["is_default"]),
+        # SC 261217-2: active checkbox on the Languages tab.
+        "is_active": bool(r.get("is_active", True)),
         "labels": r["labels"] or {},
         "sort_order": r["sort_order"],
     }
@@ -2592,10 +2594,9 @@ def _row_to_language(r: dict) -> dict:
 def list_languages():
     with pool.connection() as conn:
         with conn.cursor(row_factory=dict_row) as cur:
-            cur.execute(
-                "select code, name, is_default, labels, sort_order "
-                "from language order by sort_order, code"
-            )
+            # select * (not a column list) so this keeps working before
+            # migration 051 adds is_active (SC 261217-2).
+            cur.execute("select * from language order by sort_order, code")
             rows = cur.fetchall()
     return [_row_to_language(r) for r in rows]
 
@@ -2637,7 +2638,7 @@ async def create_language(request: Request, _admin=Depends(current_admin_require
             cur.execute(
                 "insert into language (code, name, is_default, sort_order) "
                 "values (%s, %s, %s, %s) "
-                "returning code, name, is_default, labels, sort_order",
+                "returning *",
                 (code, name, is_default, next_order),
             )
             row = cur.fetchone()
@@ -2681,6 +2682,12 @@ async def update_language(
                         "update language set is_default = false where code = %s",
                         (code,),
                     )
+            if "is_active" in payload:
+                # SC 261217-2: Languages tab active checkbox.
+                cur.execute(
+                    "update language set is_active = %s where code = %s",
+                    (bool(payload.get("is_active")), code),
+                )
             if "labels" in payload:
                 labels = payload.get("labels")
                 if not isinstance(labels, dict):
@@ -2697,8 +2704,7 @@ async def update_language(
                     (json.dumps(cleaned), code),
                 )
             cur.execute(
-                "select code, name, is_default, labels, sort_order "
-                "from language where code = %s",
+                "select * from language where code = %s",
                 (code,),
             )
             row = cur.fetchone()
