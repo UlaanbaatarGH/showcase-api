@@ -437,7 +437,9 @@ async def upsert_me(request: Request, user=Depends(current_user_required)):
             cur.execute(
                 "insert into app_user (id, login_name) values (%s, %s) "
                 "on conflict (id) do update set login_name = app_user.login_name "
-                "returning id, login_name, is_admin, created_at",
+                # SC 261217-3: the profile carries the UI language.
+                "returning id, login_name, is_admin, created_at, "
+                "to_jsonb(app_user)->>'preferred_language' as preferred_language",
                 (user["id"], login_name),
             )
             row = cur.fetchone()
@@ -484,7 +486,9 @@ def get_me(user=Depends(current_user_required)):
             cur.execute(
                 # FIX420.4.2.5: surface the user's email so the Contact
                 # panel can pre-fill <msg-reply-addr> when signed in.
-                "select id, login_name, email, is_admin, created_at "
+                # SC 261217-3: the profile carries the UI language.
+                "select id, login_name, email, is_admin, created_at, "
+                "to_jsonb(app_user)->>'preferred_language' as preferred_language "
                 "from app_user where id = %s",
                 (user["id"],),
             )
@@ -717,6 +721,8 @@ def _user_row_to_dict(row, projects, see_sensitive=True):
         # FIX310.12 / FIX311.2.1.7 <user-is-locked-out>: not gated by
         # FIX311.5.9 — unlike email/access-code it isn't listed there.
         "is_locked_out": bool(row.get("is_locked_out")),
+        # SC 261217-3 <user-preferred-language>: None = app default (EN).
+        "preferred_language": row.get("preferred_language"),
         "projects": projects,
     }
 
@@ -747,6 +753,9 @@ def list_users(user=Depends(current_user_required)):
             cur.execute(
                 "select u.id, u.login_name, u.email, u.access_code, u.is_admin, "
                 "       u.is_locked_out, "
+                # SC 261217-3: read through to_jsonb so the list keeps
+                # working before migration 052 adds the column.
+                "       to_jsonb(u)->>'preferred_language' as preferred_language, "
                 "       (au.encrypted_password is not null) as has_password "
                 "from app_user u "
                 "left join auth.users au on au.id = u.id "
@@ -3009,11 +3018,14 @@ async def update_user(
     _admin=Depends(current_admin_required),
 ):
     """FIX311.5.4 / FIX311.5.5: rename or change the email of an
-    existing user. Both fields stay unique across app_user."""
+    existing user. Both fields stay unique across app_user.
+    SC 261217-3: also sets <user-preferred-language> ('' = app default)."""
     payload = await request.json() if await request.body() else {}
     name = payload.get("name")
     email = payload.get("email")
-    if name is None and email is None:
+    has_lang = "preferred_language" in payload
+    lang = (payload.get("preferred_language") or "").strip() or None
+    if name is None and email is None and not has_lang:
         return {"ok": True}
     with pool.connection() as conn:
         with conn.cursor(row_factory=dict_row) as cur:
@@ -3048,6 +3060,17 @@ async def update_user(
                 cur.execute(
                     "update app_user set email = %s where id = %s",
                     (email, user_id),
+                )
+            # SC 261217-3 <user-preferred-language>: must be an existing
+            # language; None falls back to the app default (EN).
+            if has_lang:
+                if lang is not None:
+                    cur.execute("select 1 from language where code = %s", (lang,))
+                    if not cur.fetchone():
+                        raise HTTPException(status_code=400, detail="unknown language")
+                cur.execute(
+                    "update app_user set preferred_language = %s where id = %s",
+                    (lang, user_id),
                 )
         conn.commit()
     return {"ok": True}
