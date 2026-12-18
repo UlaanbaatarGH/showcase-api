@@ -3654,6 +3654,9 @@ def showcase(slug: Optional[str] = None, user=Depends(current_user_optional)):
                   to_jsonb(f)->>'flag_notes' as flag_notes,
                   img.storage_key as main_storage_key,
                   img.rotation    as main_rotation,
+                  -- SC 261206-1183: pending (non-destructive) crop, so the
+                  -- gallery can show the edited main image before flatten.
+                  img.crop        as main_crop,
                   img.thumb_created_at as main_thumb_created_at,
                   img.created_at as main_created_at,
                   exists (select 1 from folder_image where folder_id = f.id) as has_image,
@@ -3795,6 +3798,7 @@ def showcase(slug: Optional[str] = None, user=Depends(current_user_optional)):
                 if r["main_storage_key"] else None
             ),
             "main_rotation": r["main_rotation"],
+            "main_crop": r["main_crop"],
             "has_image": bool(r["has_image"]),
             # FIX504.2.1.2.2.4 <Image size>: sum of this item's image bytes.
             "image_bytes": int(r["image_bytes"] or 0),
