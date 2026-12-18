@@ -4,6 +4,9 @@
 -- Re-running keeps admin edits: existing ja labels win over these.
 -- Idempotent: safe to re-run.
 
+-- Same column as 051, so 053 also runs when 051 has not been applied.
+alter table language add column if not exists is_active boolean not null default true;
+
 insert into language (code, name, is_default, is_active, labels, sort_order)
 values (
   'ja', '日本語', false, true,
