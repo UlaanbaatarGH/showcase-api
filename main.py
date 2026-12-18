@@ -3643,6 +3643,9 @@ def showcase(slug: Optional[str] = None, user=Depends(current_user_optional)):
                   f.properties,
                   f.zoom_factor,
                   f.is_flagged,
+                  -- SC 261218-7 <item-flag-notes>: via to_jsonb so this
+                  -- keeps working before migration 054 adds the column.
+                  to_jsonb(f)->>'flag_notes' as flag_notes,
                   img.storage_key as main_storage_key,
                   img.rotation    as main_rotation,
                   img.thumb_created_at as main_thumb_created_at,
@@ -3771,6 +3774,8 @@ def showcase(slug: Optional[str] = None, user=Depends(current_user_optional)):
             "properties": r["properties"] or {},
             # FIX525.3.5 <action-item-flagging>.
             "is_flagged": bool(r["is_flagged"]),
+            # SC 261218-7 <item-flag-notes>.
+            "flag_notes": r.get("flag_notes") or "",
             "main_image_url": (
                 public_image_url(r["main_storage_key"], r["main_created_at"])
                 if r["main_storage_key"] else None
@@ -4327,9 +4332,14 @@ async def set_item_flag(
     'needs fixing' flag on an item. FIX525.3.5.2: only an Admin or a project
     Data Manager (<project-data-mngrs>) may do this -- same admin-exempt
     is_data_manager check /api/showcase uses to compute is_admin_or_manager.
-    Visible to any viewer once set; only the write is gated."""
+    Visible to any viewer once set; only the write is gated.
+    SC 261218-7 / SC 261218-10: optional 'notes' sets <item-flag-notes>;
+    'flagged' may be omitted to change the notes only."""
     payload = await request.json()
+    has_flag = "flagged" in payload
     flagged = bool(payload.get("flagged"))
+    has_notes = "notes" in payload
+    notes = (payload.get("notes") or "").strip()
     with pool.connection() as conn:
         with conn.cursor(row_factory=dict_row) as cur:
             cur.execute(
@@ -4353,12 +4363,28 @@ async def set_item_flag(
                 )
                 if not cur.fetchone():
                     raise HTTPException(status_code=403, detail="not a data manager on this project")
+            if has_flag:
+                cur.execute(
+                    "update folder set is_flagged = %s where id = %s",
+                    (flagged, folder_id),
+                )
+            if has_notes:
+                cur.execute(
+                    "update folder set flag_notes = %s where id = %s",
+                    (notes, folder_id),
+                )
             cur.execute(
-                "update folder set is_flagged = %s where id = %s",
-                (flagged, folder_id),
+                "select is_flagged, to_jsonb(folder)->>'flag_notes' as flag_notes "
+                "from folder where id = %s",
+                (folder_id,),
             )
+            cur_row = cur.fetchone()
         conn.commit()
-    return {"folder_id": folder_id, "is_flagged": flagged}
+    return {
+        "folder_id": folder_id,
+        "is_flagged": bool(cur_row["is_flagged"]),
+        "flag_notes": cur_row["flag_notes"] or "",
+    }
 
 
 # ============================================================
