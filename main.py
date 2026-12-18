@@ -153,9 +153,15 @@ def _create_thumbnail(storage_key: str) -> None:
         im = ImageOps.exif_transpose(im)
         im = im.convert("RGB")
         w, h = im.size
-        side = min(w, h)
-        left, top = (w - side) // 2, (h - side) // 2
-        im = im.crop((left, top, left + side, top + side)).resize((400, 400), Image.LANCZOS)
+        if max(w, h) / max(1, min(w, h)) > 1.3:
+            # SC 261218-22: elongated image (side ratio > 1.3) -- keep the
+            # whole longer side, fitted in 400x400, no crop; the gallery
+            # letterboxes it (sc-thumb-full).
+            im.thumbnail((400, 400), Image.LANCZOS)
+        else:
+            side = min(w, h)
+            left, top = (w - side) // 2, (h - side) // 2
+            im = im.crop((left, top, left + side, top + side)).resize((400, 400), Image.LANCZOS)
         buf = io.BytesIO()
         im.save(buf, format="JPEG", quality=80)
     upload_to_bucket(thumbnail_storage_key(storage_key), buf.getvalue(), "image/jpeg")
