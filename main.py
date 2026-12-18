@@ -4373,6 +4373,12 @@ async def set_item_flag(
                     "update folder set flag_notes = %s where id = %s",
                     (notes, folder_id),
                 )
+                # SC 261218-12: setting a text automatically sets the flag ON.
+                if notes:
+                    cur.execute(
+                        "update folder set is_flagged = true where id = %s",
+                        (folder_id,),
+                    )
             cur.execute(
                 "select is_flagged, to_jsonb(folder)->>'flag_notes' as flag_notes "
                 "from folder where id = %s",
