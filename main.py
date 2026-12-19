@@ -3760,6 +3760,18 @@ def showcase(slug: Optional[str] = None, user=Depends(current_user_optional)):
             ratings_by_folder = {}
             for r in cur.fetchall():
                 ratings_by_folder.setdefault(r["folder_id"], {})[str(r["user_id"])] = r["rating_value_id"]
+            # SC 261219-1 Comment [user]: only the caller's own comment.
+            my_comments_by_folder = {}
+            if user is not None:
+                cur.execute(
+                    "select ic.folder_id, ic.comment from item_comment ic "
+                    "join folder f on f.id = ic.folder_id "
+                    "where f.project_id = %s and ic.user_id = %s",
+                    (project["id"], user["id"]),
+                )
+                my_comments_by_folder = {
+                    r["folder_id"]: r["comment"] for r in cur.fetchall()
+                }
             # FIX520.4.7 <rating-conflict-detection>: only computed when
             # show_rating_conflict is on.
             conflict_folder_ids = set()
@@ -3810,6 +3822,8 @@ def showcase(slug: Optional[str] = None, user=Depends(current_user_optional)):
             # FIX504.2.1.2.2.6: every rater's rating of this item, keyed by
             # user_id (string, since JSON object keys can't be a uuid).
             "ratings_by_user": ratings_by_folder.get(r["id"], {}),
+            # SC 261219-1: the caller's own Comment [user] ('' if none).
+            "my_comment": my_comments_by_folder.get(r["id"], ""),
             # FIX520.4.7 / FIX520.4.8 <item-with-conflicting-rating>.
             "has_rating_conflict": r["id"] in conflict_folder_ids,
         }
@@ -4330,6 +4344,54 @@ async def set_item_rating(
                 )
         conn.commit()
     return {"folder_id": folder_id, "rating_value_id": rating_value_id}
+
+
+@app.post("/api/folders/{folder_id}/comment")
+async def set_item_comment(
+    folder_id: int,
+    request: Request,
+    user=Depends(current_user_required),
+):
+    """SC 261219-1 Comment [user]: sets the caller's own comment on an
+    item. Same gate as set_item_rating (rating enabled + caller is a
+    rater). An empty comment deletes the row."""
+    payload = await request.json()
+    comment = (payload.get("comment") or "").strip()
+    with pool.connection() as conn:
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(
+                "select f.project_id, p.enable_rating "
+                "from folder f join project p on p.id = f.project_id "
+                "where f.id = %s",
+                (folder_id,),
+            )
+            row = cur.fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="item not found")
+            if not row["enable_rating"]:
+                raise HTTPException(status_code=403, detail="rating is not enabled for this project")
+            cur.execute(
+                "select 1 from project_access "
+                "where project_id = %s and user_id = %s and is_rater",
+                (row["project_id"], user["id"]),
+            )
+            if not cur.fetchone():
+                raise HTTPException(status_code=403, detail="not a rater on this project")
+            if comment:
+                cur.execute(
+                    "insert into item_comment (folder_id, user_id, comment) "
+                    "values (%s, %s, %s) "
+                    "on conflict (folder_id, user_id) "
+                    "do update set comment = excluded.comment",
+                    (folder_id, user["id"], comment),
+                )
+            else:
+                cur.execute(
+                    "delete from item_comment where folder_id = %s and user_id = %s",
+                    (folder_id, user["id"]),
+                )
+        conn.commit()
+    return {"folder_id": folder_id, "comment": comment}
 
 
 @app.post("/api/folders/{folder_id}/flag")
