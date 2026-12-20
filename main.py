@@ -2937,6 +2937,223 @@ def delete_shared_value(value_id: int, _admin=Depends(current_admin_required)):
             return {"items": _shared_list(cur)}
 
 
+# ============================================================
+# SC 261219-6 Shared data table: an uploaded Google sheet (migration
+# 057). Admin side = <panel-shared-data> Tables tab; project side =
+# the Shared table View panel (SC 261220-4), one View per table.
+# ============================================================
+_SHARED_TABLE_MAX_ROWS = 20000
+
+
+def _shared_tables(cur) -> list:
+    # SC 261220-7 Tables list: no table content here, only its summary.
+    cur.execute(
+        "select id, name, url, imported_at, jsonb_array_length(rows) as row_count "
+        "from shared_table order by sort_order, id"
+    )
+    tables = [
+        {
+            "id": r["id"], "name": r["name"], "url": r["url"],
+            "imported_at": r["imported_at"].isoformat() if r["imported_at"] else None,
+            "row_count": r["row_count"], "project_ids": [],
+        }
+        for r in cur.fetchall()
+    ]
+    by_id = {t["id"]: t for t in tables}
+    cur.execute("select table_id, project_id from shared_table_project order by project_id")
+    for r in cur.fetchall():
+        t = by_id.get(r["table_id"])
+        if t is not None:
+            t["project_ids"].append(r["project_id"])
+    return tables
+
+
+def _shared_table_name_taken(cur, name: str, exclude_id=None) -> bool:
+    cur.execute(
+        "select 1 from shared_table where lower(name) = lower(%s) "
+        "and id is distinct from %s",
+        (name, exclude_id),
+    )
+    return cur.fetchone() is not None
+
+
+def _project_shared_tables(project_id: int) -> list:
+    # SC 261220-1: the shared tables visible as a View in this project.
+    try:
+        with pool.connection() as conn:
+            with conn.cursor(row_factory=dict_row) as cur:
+                cur.execute(
+                    "select t.id, t.name from shared_table t "
+                    "join shared_table_project tp on tp.table_id = t.id "
+                    "where tp.project_id = %s order by t.sort_order, t.id",
+                    (project_id,),
+                )
+                return [{"id": r["id"], "name": r["name"]} for r in cur.fetchall()]
+    except psycopg.errors.UndefinedTable:
+        return []
+
+
+@app.get("/api/admin/shared-tables")
+def list_shared_tables(_admin=Depends(current_admin_required)):
+    with pool.connection() as conn:
+        with conn.cursor(row_factory=dict_row) as cur:
+            return _shared_tables(cur)
+
+
+# SC 261220-5 Add table: a new table needs a unique name (SC 261206-902).
+@app.post("/api/admin/shared-tables")
+async def create_shared_table(request: Request, _admin=Depends(current_admin_required)):
+    payload = await request.json() if await request.body() else {}
+    name = _shared_text(payload, "name")
+    with pool.connection() as conn:
+        with conn.cursor(row_factory=dict_row) as cur:
+            if _shared_table_name_taken(cur, name):
+                raise HTTPException(status_code=409, detail="table name already exists")
+            cur.execute(
+                "insert into shared_table (name, sort_order) values "
+                "(%s, (select coalesce(max(sort_order), -1) + 1 from shared_table)) "
+                "returning id",
+                (name,),
+            )
+            new_id = cur.fetchone()["id"]
+            conn.commit()
+            return {"id": new_id, "items": _shared_tables(cur)}
+
+
+# SC 261206-902 Table name, SC 261219-11 url, SC 261220-1 Projects.
+# Each field is optional: only the ones present are changed.
+@app.patch("/api/admin/shared-tables/{table_id}")
+async def update_shared_table(
+    table_id: int, request: Request, _admin=Depends(current_admin_required)
+):
+    payload = await request.json() if await request.body() else {}
+    with pool.connection() as conn:
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute("select 1 from shared_table where id = %s", (table_id,))
+            if not cur.fetchone():
+                raise HTTPException(status_code=404, detail="table not found")
+            if "name" in payload:
+                name = _shared_text(payload, "name")
+                if _shared_table_name_taken(cur, name, table_id):
+                    raise HTTPException(status_code=409, detail="table name already exists")
+                cur.execute("update shared_table set name = %s where id = %s", (name, table_id))
+            if "url" in payload:
+                url = (payload.get("url") or "").strip()
+                if url and not _GSHEET_ID_RE.search(url):
+                    raise HTTPException(status_code=400, detail="not a Google sheet url")
+                cur.execute("update shared_table set url = %s where id = %s", (url, table_id))
+            if "project_ids" in payload:
+                ids = payload.get("project_ids")
+                if not isinstance(ids, list) or not all(isinstance(x, int) for x in ids):
+                    raise HTTPException(status_code=400, detail="project_ids must be a list of ids")
+                ids = sorted(set(ids))
+                if ids:
+                    cur.execute("select count(*) as n from project where id = any(%s)", (ids,))
+                    if cur.fetchone()["n"] != len(ids):
+                        raise HTTPException(status_code=400, detail="unknown project")
+                cur.execute("delete from shared_table_project where table_id = %s", (table_id,))
+                for pid in ids:
+                    cur.execute(
+                        "insert into shared_table_project (table_id, project_id) values (%s, %s)",
+                        (table_id, pid),
+                    )
+            conn.commit()
+            return {"items": _shared_tables(cur)}
+
+
+# SC 261220-6 Remove table (its project links go with it, cascade).
+@app.delete("/api/admin/shared-tables/{table_id}")
+def delete_shared_table(table_id: int, _admin=Depends(current_admin_required)):
+    with pool.connection() as conn:
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute("delete from shared_table where id = %s", (table_id,))
+            conn.commit()
+            return {"items": _shared_tables(cur)}
+
+
+# SC 261220-2 Import: the browser reads the Google sheet (same public
+# CSV export as FIX370) and sends the parsed table; it replaces the
+# stored one (SC 261219-9). Admin only.
+@app.post("/api/admin/shared-tables/{table_id}/import")
+async def import_shared_table(
+    table_id: int, request: Request, _admin=Depends(current_admin_required)
+):
+    payload = await request.json() if await request.body() else {}
+    columns = payload.get("columns")
+    rows = payload.get("rows")
+    if not isinstance(columns, list) or not all(isinstance(c, str) for c in columns):
+        raise HTTPException(status_code=400, detail="columns must be a list of strings")
+    if not isinstance(rows, list) or not all(
+        isinstance(r, list) and all(isinstance(c, str) for c in r) for r in rows
+    ):
+        raise HTTPException(status_code=400, detail="rows must be a list of string lists")
+    if len(rows) > _SHARED_TABLE_MAX_ROWS:
+        raise HTTPException(status_code=400, detail=f"too many rows (max {_SHARED_TABLE_MAX_ROWS})")
+    with pool.connection() as conn:
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(
+                "update shared_table set columns = %s::jsonb, rows = %s::jsonb, "
+                "imported_at = now() where id = %s returning id",
+                (json.dumps(columns), json.dumps(rows), table_id),
+            )
+            if not cur.fetchone():
+                raise HTTPException(status_code=404, detail="table not found")
+            conn.commit()
+            return {"items": _shared_tables(cur)}
+
+
+# SC 261220-4 Shared table View panel: read-only content of one shared
+# table, for a project the table is visible in (SC 261220-1). Same
+# reach as the project list (FIX400.2.1.2 / FIX400.2.1.3): public
+# project, admin, owner or a project_access row.
+@app.get("/api/projects/{project_id}/shared-tables/{table_id}")
+def get_project_shared_table(
+    project_id: int, table_id: int, user=Depends(current_user_optional)
+):
+    with pool.connection() as conn:
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(
+                "select t.id, t.name, t.url, t.columns, t.rows, t.imported_at, "
+                "       p.is_public, p.owner_id "
+                "from shared_table t "
+                "join shared_table_project tp on tp.table_id = t.id "
+                "join project p on p.id = tp.project_id "
+                "where t.id = %s and p.id = %s",
+                (table_id, project_id),
+            )
+            t = cur.fetchone()
+            if not t:
+                raise HTTPException(status_code=404, detail="table not found")
+            is_admin = False
+            if user is not None:
+                cur.execute("select is_admin from app_user where id = %s", (user["id"],))
+                pr = cur.fetchone()
+                is_admin = bool(pr and pr["is_admin"])
+            if not t["is_public"] and not is_admin:
+                allowed = False
+                if user is not None:
+                    if str(t["owner_id"]) == str(user["id"]):
+                        allowed = True
+                    else:
+                        cur.execute(
+                            "select 1 from project_access where project_id = %s and user_id = %s",
+                            (project_id, user["id"]),
+                        )
+                        allowed = cur.fetchone() is not None
+                if not allowed:
+                    raise HTTPException(status_code=404, detail="table not found")
+            if not is_admin and _maintenance_enabled():
+                raise HTTPException(status_code=503, detail="site is in maintenance")
+            return {
+                "id": t["id"], "name": t["name"],
+                # The url is only needed for Import (admin).
+                "url": t["url"] if is_admin else None,
+                "columns": t["columns"], "rows": t["rows"],
+                "imported_at": t["imported_at"].isoformat() if t["imported_at"] else None,
+                "can_import": is_admin,
+            }
+
+
 @app.post("/api/admin/projects/{project_id}/move")
 async def move_admin_project(
     project_id: int,
@@ -3853,6 +4070,8 @@ def showcase(slug: Optional[str] = None, user=Depends(current_user_optional)):
             "title_size": project.get("title_size"),
             "title_colour": project.get("title_colour"),
             "title_is_bold": bool(project.get("title_is_bold")),
+            # SC 261220-1: shared tables visible here as a View (SC 261206-902).
+            "shared_tables": _project_shared_tables(project["id"]),
         },
         "properties": properties,
         "view_setup": project["view_setup"] or {},
