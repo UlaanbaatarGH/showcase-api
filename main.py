@@ -3160,6 +3160,16 @@ def get_project_shared_table(
                 raise HTTPException(status_code=503, detail="site is in maintenance")
             binding = _shared_table_binding(cur, table_id)
             projects = _shared_table_projects(cur, table_id)
+            columns, rows = t["columns"] or [], t["rows"] or []
+            row_matches = _shared_table_row_matches(cur, columns, rows, projects, binding)
+            can_validate = is_admin
+            if not is_admin and user is not None:
+                cur.execute(
+                    "select is_setup_mngr from project_access where project_id = %s and user_id = %s",
+                    (project_id, user["id"]),
+                )
+                pa = cur.fetchone()
+                can_validate = bool(pa and pa["is_setup_mngr"])
             return {
                 "id": t["id"], "name": t["name"],
                 # The url is only needed for Import (admin).
@@ -3171,10 +3181,112 @@ def get_project_shared_table(
                 # with their colour (SC 261222-6).
                 "projects": projects,
                 # SC 261222-12 / SC 261222-13: per row, the matching cells.
-                "row_matches": _shared_table_row_matches(
-                    cur, t["columns"] or [], t["rows"] or [], projects, binding,
+                "row_matches": row_matches,
+                # SC 261222-19 / SC 261222-20 / SC 261221-5: per row, null,
+                # 'valid', 'invalid', or 'changed' (validated binding no
+                # longer the same: binding cell in red).
+                "row_validation": _shared_table_row_validation(
+                    cur, table_id, columns, rows, projects, binding, row_matches,
                 ),
+                "binding_cols": _binding_cols(columns, binding),
+                "can_validate": can_validate,
             }
+
+
+def _binding_cols(columns, binding) -> list:
+    # SC 261222-10 / SC 261222-11: indexes of the binding columns present.
+    return list(dict.fromkeys(
+        columns.index(c) for c in (binding["binding_col1"], binding["binding_col2"])
+        if c and c in columns
+    ))
+
+
+def _row_key(row, cols) -> str:
+    # A table row is identified by its binding column values (its index
+    # changes on re-import); '' = no binding value at all.
+    vals = [_match_key(row[i]) if i < len(row) else "" for i in cols]
+    return "\x1f".join(vals) if any(vals) else ""
+
+
+def _row_bound(cells, projects) -> list:
+    # SC 261222-19 the binding n-uplet: list of (project-name, item-ref).
+    names = {p["id"]: p["name"] for p in projects}
+    out = {(names.get(it["project_id"], ""), it["ref"]) for m in (cells or []) for it in m["items"]}
+    return sorted([list(x) for x in out])
+
+
+def _shared_table_row_validation(cur, table_id, columns, rows, projects, binding, row_matches) -> list:
+    cols = _binding_cols(columns, binding)
+    try:
+        cur.execute(
+            "select row_key, state, items from shared_table_binding where table_id = %s",
+            (table_id,),
+        )
+        saved = {r["row_key"]: r for r in cur.fetchall()}
+    except psycopg.errors.UndefinedTable:
+        # Before migration 060.
+        cur.connection.rollback()
+        return [None] * len(rows)
+    out = []
+    for row, cells in zip(rows, row_matches):
+        s = saved.get(_row_key(row, cols)) if cols else None
+        if not s:
+            out.append(None)
+        elif s["state"] == "invalid":
+            out.append("invalid")
+        else:
+            # SC 261221-5: a memorized valid binding that is no longer the same.
+            same = sorted(s["items"] or []) == _row_bound(cells, projects)
+            out.append("valid" if same else "changed")
+    return out
+
+
+# SC 261222-19 Validate binding / SC 261222-20 Invalidate binding of the
+# selected rows (row indexes in the current table). The binding is taken
+# from the current table and items, not from the client. Same users as
+# Setup (SC 261222-2).
+@app.post("/api/projects/{project_id}/shared-tables/{table_id}/validation")
+async def set_shared_table_validation(
+    project_id: int, table_id: int, request: Request, user=Depends(current_user_optional)
+):
+    payload = await request.json() if await request.body() else {}
+    idx = payload.get("rows")
+    state = payload.get("state")
+    if state not in ("valid", "invalid"):
+        raise HTTPException(status_code=400, detail="state must be valid or invalid")
+    if not isinstance(idx, list) or not all(isinstance(x, int) for x in idx):
+        raise HTTPException(status_code=400, detail="rows must be a list of row indexes")
+    with pool.connection() as conn:
+        with conn.cursor(row_factory=dict_row) as cur:
+            _require_setup_mngr(cur, project_id, user)
+            _table_in_project(cur, project_id, table_id)
+            cur.execute("select columns, rows from shared_table where id = %s", (table_id,))
+            t = cur.fetchone()
+            columns, rows = t["columns"] or [], t["rows"] or []
+            binding = _shared_table_binding(cur, table_id)
+            cols = _binding_cols(columns, binding)
+            if not cols:
+                raise HTTPException(status_code=400, detail="no binding column set")
+            projects = _shared_table_projects(cur, table_id)
+            row_matches = _shared_table_row_matches(cur, columns, rows, projects, binding)
+            for i in set(idx):
+                if i < 0 or i >= len(rows):
+                    continue
+                key = _row_key(rows[i], cols)
+                if not key:
+                    continue
+                # Invalidate clears the memorized binding and keeps the
+                # row marked invalid (the red cross).
+                items = _row_bound(row_matches[i], projects) if state == "valid" else []
+                cur.execute(
+                    "insert into shared_table_binding (table_id, row_key, state, items) "
+                    "values (%s, %s, %s, %s::jsonb) "
+                    "on conflict (table_id, row_key) do update set "
+                    "state = excluded.state, items = excluded.items, updated_at = now()",
+                    (table_id, key, state, json.dumps(items)),
+                )
+            conn.commit()
+            return {"ok": True}
 
 
 # SC 261222-13 Item/Table row match: values compared ignoring case,
