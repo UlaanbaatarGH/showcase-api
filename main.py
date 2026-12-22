@@ -3204,13 +3204,19 @@ def _shared_table_binding(cur, table_id: int) -> dict:
 
 def _shared_table_projects(cur, table_id: int) -> list:
     # SC 261222-3 Projects the table applies to, in list order (by name).
+    # slug = official slug, to open the bound Item (SC 261222-16).
     cur.execute(
-        "select p.id, p.name, to_jsonb(p)->>'colour' as colour "
+        "select p.id, p.name, to_jsonb(p)->>'colour' as colour, "
+        "       (select s.label from project_slug s where s.project_id = p.id "
+        "         and s.is_official order by s.id limit 1) as slug "
         "from shared_table_project tp join project p on p.id = tp.project_id "
         "where tp.table_id = %s order by lower(p.name), p.id",
         (table_id,),
     )
-    return [{"id": r["id"], "name": r["name"], "colour": r["colour"]} for r in cur.fetchall()]
+    return [
+        {"id": r["id"], "name": r["name"], "colour": r["colour"], "slug": r["slug"]}
+        for r in cur.fetchall()
+    ]
 
 
 def _shared_table_row_matches(cur, columns, rows, projects, binding) -> list:
@@ -3234,17 +3240,20 @@ def _shared_table_row_matches(cur, columns, rows, projects, binding) -> list:
         if not prop_ids:
             continue
         cur.execute(
-            "select f.properties from folder f where f.project_id = %s and not f.is_master",
+            "select f.name, f.properties from folder f "
+            "where f.project_id = %s and not f.is_master order by f.sort_order, f.id",
             (p["id"],),
         )
         for f in cur.fetchall():
             props = f["properties"] or {}
             keys = {_match_key(props.get(pid)) for pid in prop_ids} - {""}
             for k in keys:
-                by_key.setdefault(k, []).append(p["id"])
+                # SC 261222-17 {item-ref} = the item Ref (folder name).
+                by_key.setdefault(k, []).append({"project_id": p["id"], "ref": f["name"]})
     # SC 261222-12: per row, the matching binding cells. Each gets the
     # colour of its first matching project in list order; count = number
-    # of matching items (2+ = bold red).
+    # of matching items (2+ = bold red). SC 261222-15: items = the bound
+    # Items, in project list order, for the tooltip and double-click.
     out = []
     for row in rows:
         cells = []
@@ -3252,8 +3261,10 @@ def _shared_table_row_matches(cur, columns, rows, projects, binding) -> list:
             k = _match_key(row[i]) if i < len(row) else ""
             hit = by_key.get(k, []) if k else []
             if hit:
-                first = next(p["id"] for p in projects if p["id"] in hit)
-                cells.append({"col": i, "project_id": first, "count": len(hit)})
+                cells.append({
+                    "col": i, "project_id": hit[0]["project_id"],
+                    "count": len(hit), "items": hit,
+                })
         out.append(cells or None)
     return out
 
