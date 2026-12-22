@@ -1923,14 +1923,14 @@ def list_admin_projects(user=Depends(current_user_required)):
                 cur.execute(
                     "select id, name, is_public, sort_order, "
                     "       front_introduction, introduction, "
-                    "       title_long_text, title_short_text, title_size, title_colour, title_is_bold "
+                    "       title_long_text, title_short_text, title_size, title_colour, title_is_bold, colour "
                     "from project order by sort_order, id"
                 )
             else:
                 cur.execute(
                     "select p.id, p.name, p.is_public, p.sort_order, "
                     "       p.front_introduction, p.introduction, "
-                    "       p.title_long_text, p.title_short_text, p.title_size, p.title_colour, p.title_is_bold "
+                    "       p.title_long_text, p.title_short_text, p.title_size, p.title_colour, p.title_is_bold, p.colour "
                     "from project p "
                     "join project_access pa on pa.project_id = p.id "
                     "where pa.user_id = %s "
@@ -2036,6 +2036,8 @@ def list_admin_projects(user=Depends(current_user_required)):
             "title_size": p.get("title_size"),
             "title_colour": p.get("title_colour"),
             "title_is_bold": bool(p.get("title_is_bold")),
+            # SC 261222-1 project colour (hex, null = unset).
+            "colour": p.get("colour"),
         }
         for p in projects
     ]
@@ -2154,6 +2156,7 @@ async def update_admin_project(
     has_title_size = "title_size" in payload
     has_title_colour = "title_colour" in payload
     has_title_is_bold = "title_is_bold" in payload
+    has_colour = "colour" in payload
     # Backward compat: legacy clients send 'managers' meaning both
     # roles at once — treat the list as both data + user managers so
     # the row state matches the pre-split semantics.
@@ -2319,6 +2322,17 @@ async def update_admin_project(
                 cur.execute(
                     "update project set title_is_bold = %s where id = %s",
                     (bool(payload.get("title_is_bold")), project_id),
+                )
+            # SC 261222-1 project colour, hex from the colour picker.
+            if has_colour:
+                colour = (payload.get("colour") or "").strip() or None
+                if colour is not None and not re.fullmatch(r"#[0-9a-fA-F]{3}([0-9a-fA-F]{3})?", colour):
+                    raise HTTPException(
+                        status_code=400, detail="colour must be a hex colour like #rrggbb",
+                    )
+                cur.execute(
+                    "update project set colour = %s where id = %s",
+                    (colour, project_id),
                 )
             # FIX352.2.10 / FIX352.3.{2,3,4}: replace the slug list.
             # Validates non-empty labels and exactly one official entry.
