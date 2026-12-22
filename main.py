@@ -3158,6 +3158,8 @@ def get_project_shared_table(
                     raise HTTPException(status_code=404, detail="table not found")
             if not is_admin and _maintenance_enabled():
                 raise HTTPException(status_code=503, detail="site is in maintenance")
+            binding = _shared_table_binding(cur, table_id)
+            projects = _shared_table_projects(cur, table_id)
             return {
                 "id": t["id"], "name": t["name"],
                 # The url is only needed for Import (admin).
@@ -3165,7 +3167,195 @@ def get_project_shared_table(
                 "columns": t["columns"], "rows": t["rows"],
                 "imported_at": t["imported_at"].isoformat() if t["imported_at"] else None,
                 "can_import": is_admin,
+                # SC 261222-5 Shared Table header panel: the table's projects
+                # with their colour (SC 261222-6).
+                "projects": projects,
+                # SC 261222-12 / SC 261222-13: per row, the matching items.
+                "row_matches": _shared_table_row_matches(
+                    cur, t["columns"] or [], t["rows"] or [], projects, binding,
+                ),
             }
+
+
+# SC 261222-13 Item/Table row match: values compared ignoring case,
+# accents and surrounding spaces; a blank value never matches.
+def _match_key(v) -> str:
+    s = unicodedata.normalize("NFD", str(v if v is not None else "")).strip()
+    return "".join(c for c in s if not unicodedata.combining(c)).lower()
+
+
+def _shared_table_binding(cur, table_id: int) -> dict:
+    # SC 261222-9 / SC 261222-10 / SC 261222-11. Read via to_jsonb so this
+    # keeps working before migration 059 adds the columns.
+    cur.execute(
+        "select to_jsonb(t)->>'binding_property' as prop, "
+        "       to_jsonb(t)->>'binding_col1' as col1, "
+        "       to_jsonb(t)->>'binding_col2' as col2 "
+        "from shared_table t where t.id = %s",
+        (table_id,),
+    )
+    r = cur.fetchone() or {}
+    return {
+        "binding_property": r.get("prop") or "",
+        "binding_col1": r.get("col1") or "",
+        "binding_col2": r.get("col2") or "",
+    }
+
+
+def _shared_table_projects(cur, table_id: int) -> list:
+    # SC 261222-3 Projects the table applies to, in list order (by name).
+    cur.execute(
+        "select p.id, p.name, to_jsonb(p)->>'colour' as colour "
+        "from shared_table_project tp join project p on p.id = tp.project_id "
+        "where tp.table_id = %s order by lower(p.name), p.id",
+        (table_id,),
+    )
+    return [{"id": r["id"], "name": r["name"], "colour": r["colour"]} for r in cur.fetchall()]
+
+
+def _shared_table_row_matches(cur, columns, rows, projects, binding) -> list:
+    # SC 261222-14 Enabling: binding property set and at least one of the
+    # 2 binding columns set (and present in the imported table).
+    prop = binding["binding_property"].strip()
+    cols = [columns.index(c) for c in (binding["binding_col1"], binding["binding_col2"])
+            if c and c in columns]
+    if not prop or not cols or not projects:
+        return [None] * len(rows)
+    # SC 261222-13: each project's items, keyed by their binding property
+    # value; the property is found by label in the project's Master Folders.
+    by_key: dict[str, list] = {}
+    for p in projects:
+        cur.execute(
+            "select pr.id from property pr join folder m on m.id = pr.master_folder_id "
+            "where m.project_id = %s and m.is_master and lower(pr.label) = lower(%s)",
+            (p["id"], prop),
+        )
+        prop_ids = [str(r["id"]) for r in cur.fetchall()]
+        if not prop_ids:
+            continue
+        cur.execute(
+            "select f.properties from folder f where f.project_id = %s and not f.is_master",
+            (p["id"],),
+        )
+        for f in cur.fetchall():
+            props = f["properties"] or {}
+            keys = {_match_key(props.get(pid)) for pid in prop_ids} - {""}
+            for k in keys:
+                by_key.setdefault(k, []).append(p["id"])
+    out = []
+    for row in rows:
+        keys = {_match_key(row[i]) for i in cols if i < len(row)} - {""}
+        hit: list = []
+        for k in keys:
+            hit.extend(by_key.get(k, []))
+        if not hit:
+            out.append(None)
+            continue
+        # SC 261222-12: background = colour of the first matching project
+        # in list order; count = number of matching items (2+ = red).
+        first = next(p["id"] for p in projects if p["id"] in hit)
+        out.append({"project_id": first, "count": len(hit)})
+    return out
+
+
+def _require_setup_mngr(cur, project_id: int, user) -> None:
+    # SC 261222-2: Setup is for the same users as Setup in the Catalogue
+    # view (FIX300 Setup Manager, admin-exempt).
+    if user is None:
+        raise HTTPException(status_code=401, detail="sign in required")
+    cur.execute("select is_admin from app_user where id = %s", (user["id"],))
+    pr = cur.fetchone()
+    if pr and pr["is_admin"]:
+        return
+    cur.execute(
+        "select is_setup_mngr from project_access where project_id = %s and user_id = %s",
+        (project_id, user["id"]),
+    )
+    pa = cur.fetchone()
+    if not (pa and pa["is_setup_mngr"]):
+        raise HTTPException(status_code=403, detail="setup manager only")
+
+
+def _table_in_project(cur, project_id: int, table_id: int) -> dict:
+    cur.execute(
+        "select t.columns from shared_table t "
+        "join shared_table_project tp on tp.table_id = t.id "
+        "where t.id = %s and tp.project_id = %s",
+        (table_id, project_id),
+    )
+    t = cur.fetchone()
+    if not t:
+        raise HTTPException(status_code=404, detail="table not found")
+    return t
+
+
+# SC 261222-2 Shared Table setup panel: current setup plus the choices
+# (all projects, property labels per project, table columns).
+@app.get("/api/projects/{project_id}/shared-tables/{table_id}/setup")
+def get_shared_table_setup(project_id: int, table_id: int, user=Depends(current_user_optional)):
+    with pool.connection() as conn:
+        with conn.cursor(row_factory=dict_row) as cur:
+            _require_setup_mngr(cur, project_id, user)
+            t = _table_in_project(cur, project_id, table_id)
+            cur.execute("select id, name from project order by lower(name), id")
+            all_projects = [{"id": r["id"], "name": r["name"]} for r in cur.fetchall()]
+            cur.execute(
+                "select m.project_id, pr.label from property pr "
+                "join folder m on m.id = pr.master_folder_id where m.is_master "
+                "order by pr.sort_order, pr.id"
+            )
+            labels: dict[int, list] = {}
+            for r in cur.fetchall():
+                lst = labels.setdefault(r["project_id"], [])
+                if r["label"] not in lst:
+                    lst.append(r["label"])
+            return {
+                "project_ids": [p["id"] for p in _shared_table_projects(cur, table_id)],
+                **_shared_table_binding(cur, table_id),
+                "columns": t["columns"] or [],
+                "all_projects": all_projects,
+                "property_labels": {str(k): v for k, v in labels.items()},
+            }
+
+
+# SC 261222-7 Add a project / SC 261222-8 Remove a project (the list is
+# saved whole), SC 261222-9 / SC 261222-10 / SC 261222-11 binding fields.
+@app.put("/api/projects/{project_id}/shared-tables/{table_id}/setup")
+async def save_shared_table_setup(
+    project_id: int, table_id: int, request: Request, user=Depends(current_user_optional)
+):
+    payload = await request.json() if await request.body() else {}
+    ids = payload.get("project_ids")
+    if not isinstance(ids, list) or not all(isinstance(x, int) for x in ids):
+        raise HTTPException(status_code=400, detail="project_ids must be a list of ids")
+    ids = sorted(set(ids))
+    fields = {}
+    for k in ("binding_property", "binding_col1", "binding_col2"):
+        v = payload.get(k) or ""
+        if not isinstance(v, str):
+            raise HTTPException(status_code=400, detail=f"{k} must be text")
+        fields[k] = v.strip()
+    with pool.connection() as conn:
+        with conn.cursor(row_factory=dict_row) as cur:
+            _require_setup_mngr(cur, project_id, user)
+            _table_in_project(cur, project_id, table_id)
+            if ids:
+                cur.execute("select count(*) as n from project where id = any(%s)", (ids,))
+                if cur.fetchone()["n"] != len(ids):
+                    raise HTTPException(status_code=400, detail="unknown project")
+            cur.execute(
+                "update shared_table set binding_property = %s, binding_col1 = %s, "
+                "binding_col2 = %s where id = %s",
+                (fields["binding_property"], fields["binding_col1"], fields["binding_col2"], table_id),
+            )
+            cur.execute("delete from shared_table_project where table_id = %s", (table_id,))
+            for pid in ids:
+                cur.execute(
+                    "insert into shared_table_project (table_id, project_id) values (%s, %s)",
+                    (table_id, pid),
+                )
+            conn.commit()
+            return {"ok": True}
 
 
 @app.post("/api/admin/projects/{project_id}/move")
