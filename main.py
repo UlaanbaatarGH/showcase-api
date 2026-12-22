@@ -3170,7 +3170,7 @@ def get_project_shared_table(
                 # SC 261222-5 Shared Table header panel: the table's projects
                 # with their colour (SC 261222-6).
                 "projects": projects,
-                # SC 261222-12 / SC 261222-13: per row, the matching items.
+                # SC 261222-12 / SC 261222-13: per row, the matching cells.
                 "row_matches": _shared_table_row_matches(
                     cur, t["columns"] or [], t["rows"] or [], projects, binding,
                 ),
@@ -3242,19 +3242,19 @@ def _shared_table_row_matches(cur, columns, rows, projects, binding) -> list:
             keys = {_match_key(props.get(pid)) for pid in prop_ids} - {""}
             for k in keys:
                 by_key.setdefault(k, []).append(p["id"])
+    # SC 261222-12: per row, the matching binding cells. Each gets the
+    # colour of its first matching project in list order; count = number
+    # of matching items (2+ = bold red).
     out = []
     for row in rows:
-        keys = {_match_key(row[i]) for i in cols if i < len(row)} - {""}
-        hit: list = []
-        for k in keys:
-            hit.extend(by_key.get(k, []))
-        if not hit:
-            out.append(None)
-            continue
-        # SC 261222-12: background = colour of the first matching project
-        # in list order; count = number of matching items (2+ = red).
-        first = next(p["id"] for p in projects if p["id"] in hit)
-        out.append({"project_id": first, "count": len(hit)})
+        cells = []
+        for i in dict.fromkeys(cols):
+            k = _match_key(row[i]) if i < len(row) else ""
+            hit = by_key.get(k, []) if k else []
+            if hit:
+                first = next(p["id"] for p in projects if p["id"] in hit)
+                cells.append({"col": i, "project_id": first, "count": len(hit)})
+        out.append(cells or None)
     return out
 
 
