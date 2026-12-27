@@ -3486,9 +3486,9 @@ async def save_shared_table_setup(
 # all projects (table external_basket, migration 061). An Item belongs
 # to 0 or 1 basket (SC 261227-14, folder.external_basket_id).
 # ============================================================
-def _can_use_baskets(cur, user) -> bool:
-    """Who sees and sets the External Basket of an Item: admins only
-    (SC 261227-20)."""
+def _can_push_to_baskets(cur, user) -> bool:
+    """Who sets the External Basket of an Item: admins only (SC 261227-20).
+    Every signed-in user sees them."""
     if not user:
         return False
     cur.execute("select is_admin from app_user where id = %s", (user["id"],))
@@ -3587,7 +3587,7 @@ async def set_item_external_basket(
     basket_id = payload.get("basket_id")
     with pool.connection() as conn:
         with conn.cursor(row_factory=dict_row) as cur:
-            if not _can_use_baskets(cur, user):
+            if not _can_push_to_baskets(cur, user):
                 raise HTTPException(status_code=403, detail="not allowed to use external baskets")
             if basket_id is not None:
                 cur.execute(
@@ -4379,9 +4379,9 @@ def showcase(slug: Optional[str] = None, user=Depends(current_user_optional)):
                 (project["id"],),
             )
             rows = cur.fetchall()
-            # SC 261227-18: baskets, only for those who can use them.
-            can_use_baskets = _can_use_baskets(cur, user)
-            external_baskets = _external_baskets(cur) if can_use_baskets else []
+            # SC 261227-18 / SC 261227-30: baskets, for any signed-in user.
+            sees_baskets = user is not None
+            external_baskets = _external_baskets(cur) if sees_baskets else []
             # FIX507.2.2.1 <table-rating-values>: text + icon rows.
             # Bug fix: sort_order was never actually sent to the client
             # (only used server-side for the ORDER BY) -- every client-side
@@ -4490,7 +4490,7 @@ def showcase(slug: Optional[str] = None, user=Depends(current_user_optional)):
             # SC 261218-7 <item-flag-notes>.
             "flag_notes": r.get("flag_notes") or "",
             # SC 261227-14 External basket.
-            "external_basket_id": r["external_basket_id"] if can_use_baskets else None,
+            "external_basket_id": r["external_basket_id"] if sees_baskets else None,
             "main_image_url": (
                 public_image_url(r["main_storage_key"], r["main_created_at"])
                 if r["main_storage_key"] else None
