@@ -3487,8 +3487,8 @@ async def save_shared_table_setup(
 # to 0 or 1 basket (SC 261227-14, folder.external_basket_id).
 # ============================================================
 def _can_use_baskets(cur, user) -> bool:
-    """Who sees and sets the External Basket of an Item. The rights are
-    still to be defined in the spec: admins only until then."""
+    """Who sees and sets the External Basket of an Item: admins only
+    (SC 261227-20)."""
     if not user:
         return False
     cur.execute("select is_admin from app_user where id = %s", (user["id"],))
@@ -3596,6 +3596,23 @@ async def set_item_external_basket(
                 )
                 if not cur.fetchone():
                     raise HTTPException(status_code=404, detail="basket not found or inactive")
+                # SC 261227-20: only an Item with no rating, or only red
+                # cross ratings, whoever rated it. Ratings are ignored when
+                # the project has rating off. Taking out is always allowed.
+                cur.execute(
+                    "select 1 from item_rating ir "
+                    "join rating_value rv on rv.id = ir.rating_value_id "
+                    "join folder f on f.id = ir.folder_id "
+                    "join project p on p.id = f.project_id "
+                    "where ir.folder_id = %s and p.enable_rating "
+                    "and rv.icon is distinct from 'no' limit 1",
+                    (folder_id,),
+                )
+                if cur.fetchone():
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Not pushed: the Item has a rating other than a red cross.",
+                    )
             cur.execute(
                 "update folder set external_basket_id = %s "
                 "where id = %s and not is_master returning id",
