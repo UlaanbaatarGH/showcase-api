@@ -3481,6 +3481,132 @@ async def save_shared_table_setup(
             return {"ok": True}
 
 
+# ============================================================
+# SC 261227-2 Admin/Baskets panel: External Baskets, one list common to
+# all projects (table external_basket, migration 061). An Item belongs
+# to 0 or 1 basket (SC 261227-14, folder.external_basket_id).
+# ============================================================
+def _can_use_baskets(cur, user) -> bool:
+    """Who sees and sets the External Basket of an Item. The rights are
+    still to be defined in the spec: admins only until then."""
+    if not user:
+        return False
+    cur.execute("select is_admin from app_user where id = %s", (user["id"],))
+    row = cur.fetchone()
+    return bool(row and row["is_admin"])
+
+
+def _external_baskets(cur) -> list:
+    # Empty before migration 061, so reads keep working.
+    cur.execute("select to_regclass('external_basket') is not null as ok")
+    if not cur.fetchone()["ok"]:
+        return []
+    cur.execute(
+        "select id, name, shortname, shortcut, is_active "
+        "from external_basket order by sort_order, id"
+    )
+    return cur.fetchall()
+
+
+@app.get("/api/admin/external-baskets")
+def list_external_baskets(_admin=Depends(current_admin_required)):
+    with pool.connection() as conn:
+        with conn.cursor(row_factory=dict_row) as cur:
+            return _external_baskets(cur)
+
+
+# SC 261227-12 Save: the whole panel at once. items = the rows in order
+# (no id = new row); deleted_ids = the rows removed with Del, sent
+# explicitly so a basket added meanwhile by someone else is kept.
+@app.post("/api/admin/external-baskets")
+async def save_external_baskets(request: Request, _admin=Depends(current_admin_required)):
+    payload = await request.json()
+    items = []
+    names, shortcuts = set(), set()
+    for it in payload.get("items") or []:
+        name = (it.get("name") or "").strip()
+        shortcut = (it.get("shortcut") or "").strip()
+        if not name:
+            raise HTTPException(status_code=400, detail="basket name required")
+        # SC 261227-7: two baskets cannot have the same name.
+        if name.lower() in names:
+            raise HTTPException(status_code=409, detail=f"basket name already exists: {name}")
+        names.add(name.lower())
+        if shortcut:
+            if shortcut in shortcuts:
+                raise HTTPException(status_code=409, detail=f"key shortcut already used: {shortcut}")
+            shortcuts.add(shortcut)
+        items.append({
+            "id": it.get("id"),
+            "name": name,
+            "shortname": (it.get("shortname") or "").strip(),
+            "shortcut": shortcut,
+            "is_active": it.get("is_active") is not False,
+        })
+    deleted_ids = [int(i) for i in payload.get("deleted_ids") or []]
+    kept_ids = [int(it["id"]) for it in items if it["id"] is not None]
+    try:
+        with pool.connection() as conn:
+            with conn.cursor(row_factory=dict_row) as cur:
+                # SC 261227-10: its Items just leave the basket (FK set null).
+                cur.execute("delete from external_basket where id = any(%s)", (deleted_ids,))
+                # Free the names first, so two rows can swap theirs.
+                cur.execute(
+                    "update external_basket set name = '#' || id || '#' || name "
+                    "where id = any(%s)",
+                    (kept_ids,),
+                )
+                for order, it in enumerate(items):
+                    values = (it["name"], it["shortname"], it["shortcut"], it["is_active"], order)
+                    if it["id"] is None:
+                        cur.execute(
+                            "insert into external_basket "
+                            "(name, shortname, shortcut, is_active, sort_order) "
+                            "values (%s, %s, %s, %s, %s)",
+                            values,
+                        )
+                    else:
+                        cur.execute(
+                            "update external_basket set name = %s, shortname = %s, "
+                            "shortcut = %s, is_active = %s, sort_order = %s where id = %s",
+                            values + (int(it["id"]),),
+                        )
+                result = _external_baskets(cur)
+            conn.commit()
+    except psycopg.errors.UniqueViolation:
+        raise HTTPException(status_code=409, detail="basket name already exists")
+    return {"items": result}
+
+
+# SC 261227-15 Push to External Basket. basket_id null = no basket.
+@app.post("/api/folders/{folder_id}/external-basket")
+async def set_item_external_basket(
+    folder_id: int, request: Request, user=Depends(current_user_required),
+):
+    payload = await request.json()
+    basket_id = payload.get("basket_id")
+    with pool.connection() as conn:
+        with conn.cursor(row_factory=dict_row) as cur:
+            if not _can_use_baskets(cur, user):
+                raise HTTPException(status_code=403, detail="not allowed to use external baskets")
+            if basket_id is not None:
+                cur.execute(
+                    "select 1 from external_basket where id = %s and is_active",
+                    (basket_id,),
+                )
+                if not cur.fetchone():
+                    raise HTTPException(status_code=404, detail="basket not found or inactive")
+            cur.execute(
+                "update folder set external_basket_id = %s "
+                "where id = %s and not is_master returning id",
+                (basket_id, folder_id),
+            )
+            if not cur.fetchone():
+                raise HTTPException(status_code=404, detail="item not found")
+        conn.commit()
+    return {"folder_id": folder_id, "external_basket_id": basket_id}
+
+
 @app.post("/api/admin/projects/{project_id}/move")
 async def move_admin_project(
     project_id: int,
@@ -4196,6 +4322,8 @@ def showcase(slug: Optional[str] = None, user=Depends(current_user_optional)):
                   -- SC 261218-7 <item-flag-notes>: via to_jsonb so this
                   -- keeps working before migration 054 adds the column.
                   to_jsonb(f)->>'flag_notes' as flag_notes,
+                  -- SC 261227-14 External basket (same, migration 061).
+                  (to_jsonb(f)->>'external_basket_id')::bigint as external_basket_id,
                   img.storage_key as main_storage_key,
                   img.rotation    as main_rotation,
                   -- SC 261206-1183: pending (non-destructive) crop, so the
@@ -4234,6 +4362,9 @@ def showcase(slug: Optional[str] = None, user=Depends(current_user_optional)):
                 (project["id"],),
             )
             rows = cur.fetchall()
+            # SC 261227-18: baskets, only for those who can use them.
+            can_use_baskets = _can_use_baskets(cur, user)
+            external_baskets = _external_baskets(cur) if can_use_baskets else []
             # FIX507.2.2.1 <table-rating-values>: text + icon rows.
             # Bug fix: sort_order was never actually sent to the client
             # (only used server-side for the ORDER BY) -- every client-side
@@ -4341,6 +4472,8 @@ def showcase(slug: Optional[str] = None, user=Depends(current_user_optional)):
             "is_flagged": bool(r["is_flagged"]),
             # SC 261218-7 <item-flag-notes>.
             "flag_notes": r.get("flag_notes") or "",
+            # SC 261227-14 External basket.
+            "external_basket_id": r["external_basket_id"] if can_use_baskets else None,
             "main_image_url": (
                 public_image_url(r["main_storage_key"], r["main_created_at"])
                 if r["main_storage_key"] else None
@@ -4403,6 +4536,8 @@ def showcase(slug: Optional[str] = None, user=Depends(current_user_optional)):
         "properties": properties,
         "view_setup": project["view_setup"] or {},
         "folders": folders,
+        # SC 261227-2 / SC 261227-15 External Baskets.
+        "external_baskets": external_baskets,
         # FIX507.2.1 / FIX507.2.2 / FIX507.2.3 <panel-rating-setup>.
         "rating_setup": {
             "enabled": bool(project.get("enable_rating")),
