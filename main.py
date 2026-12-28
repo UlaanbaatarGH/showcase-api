@@ -5640,18 +5640,63 @@ def _has_image_row(storage_key: str) -> bool:
             return cur.fetchone() is not None
 
 
+# SC 261228-15 "the user has edition rights on the item": Admins and the
+# project's Data Managers, as is_admin_or_manager in /api/showcase. The
+# local app (LOCAL_APP, no sign-in) is trusted.
+def _require_item_editor(cur, user, project_ids) -> None:
+    if LOCAL_APP:
+        return
+    cur.execute("select is_admin from app_user where id = %s", (user["id"],))
+    pr = cur.fetchone()
+    if pr and pr["is_admin"]:
+        return
+    wanted = {int(p) for p in project_ids}
+    if wanted:
+        cur.execute(
+            "select project_id from project_access "
+            "where user_id = %s and is_data_manager and project_id = any(%s)",
+            (user["id"], list(wanted)),
+        )
+        if {r["project_id"] for r in cur.fetchall()} == wanted:
+            return
+    raise HTTPException(status_code=403, detail="not a data manager on this project")
+
+
+def _require_project_editor(user, project_id) -> None:
+    with pool.connection() as conn:
+        with conn.cursor(row_factory=dict_row) as cur:
+            _require_item_editor(cur, user, [project_id])
+
+
+def _require_folder_editor(cur, user, folder_id) -> None:
+    cur.execute("select project_id from folder where id = %s", (folder_id,))
+    row = cur.fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="folder not found")
+    _require_item_editor(cur, user, [row["project_id"]])
+
+
+def _require_image_editor(cur, user, image_id) -> None:
+    # An image can be shared by several items: rights needed on all of them.
+    cur.execute(
+        "select distinct f.project_id from folder_image fi "
+        "join folder f on f.id = fi.folder_id where fi.image_id = %s",
+        (image_id,),
+    )
+    _require_item_editor(cur, user, [r["project_id"] for r in cur.fetchall()])
+
+
 @app.post("/api/images/sign-upload")
-# No auth dependency: the local app's Publish flow has no login
-# process and was 401ing here on every new image. ImportImagesDialog
-# (website, admin-only) still gates via the UI's <button-edit>/admin
-# check, not via a backend token — same posture as the rest of this file.
-async def sign_upload(request: Request):
+# SC 261228-15: the local app's Publish flow has no login process, but its
+# own backend (LOCAL_APP) resolves it to the trusted local admin.
+async def sign_upload(request: Request, user=Depends(current_user_required)):
     payload = await request.json()
     project_id = payload.get("project_id")
     item_name = payload.get("item_name") or ""
     filename = payload.get("filename") or ""
     if not project_id or not item_name or not filename:
         raise HTTPException(status_code=400, detail="project_id, item_name, filename required")
+    _require_project_editor(user, project_id)
     storage_key = (
         f"p{int(project_id)}/"
         f"{_sanitize_path_segment(item_name)}/"
@@ -5704,6 +5749,7 @@ async def delete_orphan_image(request: Request, user=Depends(current_user_requir
     expected_prefix = f"p{int(project_id)}/"
     if not str(storage_key).startswith(expected_prefix):
         raise HTTPException(status_code=400, detail="storage_key does not match project_id")
+    _require_project_editor(user, project_id)
     if _has_image_row(storage_key):
         raise HTTPException(status_code=409, detail="storage_key is referenced by a DB row")
     _bucket_delete(storage_key)
@@ -5760,6 +5806,7 @@ async def replace_image_bytes(image_id: int, request: Request, user=Depends(curr
                 row = cur.fetchone()
                 if not row:
                     raise HTTPException(status_code=404, detail="image not found")
+                _require_image_editor(cur, user, image_id)
                 old_key = row["storage_key"]
                 # Versioned key so the immutable CDN cache of the old public URL is
                 # bypassed. Small incrementing counter (_v1, _v2, ...); never stack —
@@ -5836,7 +5883,8 @@ async def set_folder_zoom_factor(folder_id: int, request: Request, user=Depends(
         except (TypeError, ValueError):
             raise HTTPException(status_code=400, detail="zoom_factor must be a number or null")
     with pool.connection() as conn:
-        with conn.cursor() as cur:
+        with conn.cursor(row_factory=dict_row) as cur:
+            _require_folder_editor(cur, user, folder_id)
             cur.execute("update folder set zoom_factor = %s where id = %s", (zf, folder_id))
         conn.commit()
     return {"folder_id": folder_id, "zoom_factor": zf}
@@ -5876,11 +5924,10 @@ def _get_or_create_folder(cur, project_id, item_name):
 
 
 @app.post("/api/folders")
-async def create_folder(request: Request):
+async def create_folder(request: Request, user=Depends(current_user_required)):
     """FIX620.4.2.2: bare item creation (no image) — lets the client stage
     a captured photo locally (status 'Added') against a real item before
-    any upload happens, same posture as /api/images/sign-upload (no auth
-    dependency; local app has no login)."""
+    any upload happens. SC 261228-15: same rights as sign-upload."""
     payload = await request.json()
     project_id = payload.get("project_id")
     name = (payload.get("name") or "").strip()
@@ -5888,6 +5935,7 @@ async def create_folder(request: Request):
         raise HTTPException(status_code=400, detail="project_id, name required")
     with pool.connection() as conn:
         with conn.cursor(row_factory=dict_row) as cur:
+            _require_item_editor(cur, user, [project_id])
             folder_id = _get_or_create_folder(cur, project_id, name)
         conn.commit()
     return {"id": folder_id, "name": name}
@@ -5915,6 +5963,7 @@ async def rename_folder(
             row = cur.fetchone()
             if not row:
                 raise HTTPException(status_code=404, detail="folder not found")
+            _require_item_editor(cur, user, [row["project_id"]])
             cur.execute(
                 "select 1 from folder where project_id = %s and id != %s and name = %s",
                 (row["project_id"], folder_id, name),
@@ -5937,9 +5986,7 @@ async def delete_folder(
     storage_keys_to_drop = []
     with pool.connection() as conn:
         with conn.cursor(row_factory=dict_row) as cur:
-            cur.execute("select id from folder where id = %s", (folder_id,))
-            if not cur.fetchone():
-                raise HTTPException(status_code=404, detail="folder not found")
+            _require_folder_editor(cur, user, folder_id)
             cur.execute(
                 "select image_id from folder_image where folder_id = %s",
                 (folder_id,),
@@ -5971,7 +6018,7 @@ async def delete_folder(
 
 
 @app.post("/api/images/confirm")
-async def confirm_image(request: Request):
+async def confirm_image(request: Request, user=Depends(current_user_required)):
     payload = await request.json()
     project_id = payload.get("project_id")
     item_name = (payload.get("item_name") or "").strip()
@@ -5990,9 +6037,13 @@ async def confirm_image(request: Request):
             raise HTTPException(status_code=400, detail="zoom_factor must be a number or null")
     if not project_id or not item_name or not storage_key:
         raise HTTPException(status_code=400, detail="project_id, item_name, storage_key required")
+    # SC 261228-15: no attaching of another project's file (sign-upload prefix).
+    if not str(storage_key).startswith(f"p{int(project_id)}/"):
+        raise HTTPException(status_code=400, detail="storage_key does not match project_id")
 
     with pool.connection() as conn:
         with conn.cursor(row_factory=dict_row) as cur:
+            _require_item_editor(cur, user, [project_id])
             folder_id = _get_or_create_folder(cur, project_id, item_name)
 
             # Record the stored byte size (read from R2) so the size stats
@@ -6158,6 +6209,7 @@ async def update_folder_image(
             existing = cur.fetchone()
             if not existing:
                 raise HTTPException(status_code=404, detail="folder_image not found")
+            _require_folder_editor(cur, user, existing["folder_id"])
             if set_is_main_true:
                 cur.execute(
                     "update folder_image set is_main = false "
@@ -6232,12 +6284,13 @@ async def delete_folder_image(
     with pool.connection() as conn:
         with conn.cursor(row_factory=dict_row) as cur:
             cur.execute(
-                "select image_id from folder_image where id = %s",
+                "select folder_id, image_id from folder_image where id = %s",
                 (folder_image_id,),
             )
             row = cur.fetchone()
             if not row:
                 raise HTTPException(status_code=404, detail="folder_image not found")
+            _require_folder_editor(cur, user, row["folder_id"])
             image_id = row["image_id"]
             cur.execute("delete from folder_image where id = %s", (folder_image_id,))
             # Any other folder_image still pointing at this image?
@@ -6312,6 +6365,7 @@ async def update_image(
             cur.execute("select id from image where id = %s", (image_id,))
             if not cur.fetchone():
                 raise HTTPException(status_code=404, detail="image not found")
+            _require_image_editor(cur, user, image_id)
             cur.execute(
                 f"update image set {', '.join(updates)} where id = %s "
                 "returning id, rotation, crop",
